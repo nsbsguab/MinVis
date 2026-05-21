@@ -1,0 +1,145 @@
+# MinVis: Binary Bottleneck Autoencoder for Semantic Visual Compression
+#
+# Architecture:
+#   RGB → CLIP (frozen) → Compress → 32×32 Binary → Recon Decoder → Reconstructed RGB
+#   Trained end-to-end with reconstruction as primary self-supervision.
+#
+# Target hardware: RTX 4070 Super (12GB VRAM)
+# Trainable params: ~30M (+ frozen CLIP 86M)
+
+# ----------------------------------------------------------------------
+# Data
+# ----------------------------------------------------------------------
+data:
+  dataset: "lvis"
+  root: "data/lvis"
+  ann_train: "lvis_v1_train.json"
+  ann_val:   "lvis_v1_val.json"
+  img_dir:   "train2017"
+  img_size: 224
+  bin_size: 32
+  num_classes: 1203
+  min_instance_area: 1000
+  long_tail_strategy: "rfs"         # Repeat Factor Sampling
+  rfs_threshold: 0.001
+  crop_around_instance: true
+  bbox_pad_ratio: 0.2
+
+# ----------------------------------------------------------------------
+# Model: encoder + compress + reconstruction
+# ----------------------------------------------------------------------
+model:
+  encoder:
+    name: "clip-vit-b/16"
+    pretrained: "openai/clip-vit-base-patch16"
+    freeze: true
+    feature_dim: 768
+    spatial_size: 14
+    skip_layers: [9, 6, 3]          # multi-scale features from transformer
+
+  compress:
+    # 14×14×768 CLIP features → 32×32×1 binary map
+    channels: [384, 256, 192]       # at 14×14, 28×28, 32×32
+    num_resblocks: [3, 3, 3]
+    norm: "groupnorm"
+    activation: "silu"
+    output: "binary"                # apply straight-through binarization
+    binarization: "ste"             # ste | soft (soft = train continuous, binarize at eval)
+
+  recon:
+    # 32×32×1 binary → 224×224×3 RGB
+    initial_channels: 256
+    channels: [256, 192, 128, 96, 64]
+    num_resblocks: [3, 3, 3, 2, 2]
+    upsample_sizes: [56, 112, 224]  # 32 → 56 → 112 → 224 (×1.75, ×2, ×2)
+    norm: "groupnorm"
+    activation: "silu"
+    out_channels: 3
+    final_activation: "sigmoid"
+
+# ----------------------------------------------------------------------
+# Loss: reconstruction is the primary signal, others are constraints
+# ----------------------------------------------------------------------
+losses:
+  # Primary: reconstruction self-supervision
+  lambda_recon_l1:         1.0     # pixel-level L1 (basic structure)
+  lambda_recon_perceptual: 0.5     # LPIPS (perceptual, not pixel)
+
+  # Semantic preservation through cycle
+  lambda_cycle_clip: 1.0           # cos(CLIP(rgb), CLIP(recon))
+
+  # Bottleneck constraints
+  lambda_binariness: 0.1           # push outputs to {0, 1}
+  lambda_sparsity:   0.01          # information bottleneck
+
+  # Optional (disabled by default — enable for ablation)
+  lambda_edge: 0.0                 # Canny edge alignment
+  lambda_adv:  0.0                 # LSGAN
+
+  perceptual:
+    network: "lpips"               # backed by AlexNet by default
+
+  binariness:
+    method: "entropy"              # entropy | l1_from_05
+
+  sparsity:
+    method: "l1"                   # encourage fewer "on" pixels
+
+# ----------------------------------------------------------------------
+# Training
+# ----------------------------------------------------------------------
+training:
+  epochs: 100
+  batch_size: 32                   # adjust to fit 4070 Super
+  num_workers: 8
+  lr: 2.0e-4
+  weight_decay: 1.0e-4
+  optimizer: "adamw"
+  betas: [0.9, 0.95]
+  scheduler: "cosine"
+  eta_min: 1.0e-6
+  warmup_epochs: 5
+  gradient_clip: 1.0
+  amp: true                        # FP16/BF16 mixed precision (required for 4070)
+  ema: true                        # weight EMA for inference stability
+  ema_decay: 0.999
+
+# ----------------------------------------------------------------------
+# Augmentation (only on RGB, no paired binary targets)
+# ----------------------------------------------------------------------
+augmentation:
+  random_resized_crop: 224
+  horizontal_flip_p: 0.5
+  rotation_deg: 10.0
+  color_jitter: [0.3, 0.3, 0.3, 0.05]
+  normalize_mean: [0.48145466, 0.4578275, 0.40821073]
+  normalize_std:  [0.26862954, 0.26130258, 0.27577711]
+
+# ----------------------------------------------------------------------
+# Evaluation: semantic-centric, not pixel-centric
+# ----------------------------------------------------------------------
+evaluation:
+  primary_metric: "clip_cycle_similarity"
+  metrics:
+    - "clip_cycle_similarity"       # cos(CLIP(rgb), CLIP(recon)) — main metric
+    - "recon_lpips"                 # perceptual reconstruction quality
+    - "recon_psnr"                  # pixel-level (informational, not optimized for)
+    - "linear_probe_top1"           # train linear classifier on binary → class
+    - "linear_probe_top5"
+    - "compression_ratio"           # bits(binary) / bits(rgb)
+    - "binary_density"              # mean ratio of "on" pixels
+  val_every: 1
+  vis_every: 5
+  vis_samples: 30
+
+# ----------------------------------------------------------------------
+# Logging
+# ----------------------------------------------------------------------
+logging:
+  save_dir: "checkpoints"
+  log_dir: "logs"
+  result_dir: "results"
+  save_interval: 5
+  use_tensorboard: true
+  use_wandb: false
+  project_name: "minvis"
